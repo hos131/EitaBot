@@ -1,0 +1,178 @@
+import discord
+import os
+import asyncio
+import uuid
+from discord.ext import commands
+from gtts import gTTS
+from gtts.tts import gTTSError
+from dotenv import load_dotenv
+from collections import deque
+
+load_dotenv()
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states = True
+bot = commands.Bot(command_prefix="/", intents=intents)
+
+tts_queues = {}
+is_processing = {}
+stay_mode = {}
+active_text_channels = {}
+active_voice_channels = {}
+
+async def process_queue(guild_id, vc):
+    if is_processing.get(guild_id, False):
+        return
+
+    is_processing[guild_id] = True
+
+    while tts_queues.get(guild_id):
+        filename = None
+        try:
+            text = tts_queues[guild_id].popleft()
+            filename = f"tts_{uuid.uuid4().hex}.mp3"
+
+            try:
+                tts = gTTS(text=text, lang="ko")
+                tts.save(filename)
+            except gTTSError as e:
+                print(f"TTS API 오류: {e}")
+                continue
+            except Exception:
+                print("네트워크 오류로 TTS 생성에 실패했습니다.")
+                continue
+
+            play_done = asyncio.Event()
+
+            def after_play(error):
+                if error:
+                    print(f"재생 오류: {error}")
+                bot.loop.call_soon_threadsafe(play_done.set)
+
+            try:
+                vc.play(discord.FFmpegPCMAudio(filename), after=after_play)
+            except discord.ClientException:
+                print("FFmpeg 실행 실패.")
+                continue
+
+            try:
+                await asyncio.wait_for(play_done.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                vc.stop()
+
+        finally:
+            if filename and os.path.exists(filename):
+                os.remove(filename)
+
+    is_processing[guild_id] = False
+
+    if not stay_mode.get(guild_id, False):
+        if vc.is_connected():
+            await vc.disconnect()
+
+async def cleanup(guild_id, vc):
+    tts_queues[guild_id] = deque()
+    is_processing[guild_id] = False
+    stay_mode[guild_id] = False
+    active_text_channels.pop(guild_id, None)
+    active_voice_channels.pop(guild_id, None)
+    if vc and vc.is_connected():
+        await vc.disconnect()
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member == bot.user:
+        return
+
+    for vc in bot.voice_clients:
+        if before.channel == vc.channel:
+            human_members = [m for m in vc.channel.members if not m.bot]
+            if len(human_members) == 0:
+                await asyncio.sleep(5)
+                human_members = [m for m in vc.channel.members if not m.bot]
+                if len(human_members) == 0:
+                    await cleanup(vc.guild.id, vc)
+
+@bot.event
+async def on_message(message):
+    print(f"메시지 감지: {message.author} / {message.content}")  # 디버그
+
+    if message.author.bot:
+        return
+
+    await bot.process_commands(message)
+
+    if message.content.startswith("/"):
+        return
+
+    guild_id = message.guild.id if message.guild else None
+    if guild_id is None:
+        return
+
+    # print(f"채널 확인: {active_text_channels.get(guild_id)} / {message.channel.id}")  # 디버그용
+    # print(f"음성 채널 확인: {active_voice_channels.get(guild_id)} / {message.author.voice}")  
+
+    if active_text_channels.get(guild_id) != message.channel.id:
+        return
+
+    if message.author.voice is None:
+        return
+    if message.author.voice.channel.id != active_voice_channels.get(guild_id):
+        return
+
+    vc = discord.utils.get(bot.voice_clients, guild=message.guild)
+    if vc is None:
+        return
+
+    if guild_id not in tts_queues:
+        tts_queues[guild_id] = deque()
+
+    if len(tts_queues[guild_id]) >= 5:
+        return
+
+    tts_queues[guild_id].append(message.content)
+    await process_queue(guild_id, vc)
+
+@bot.command(name="start")
+async def start(ctx):
+    if ctx.author.voice is None:
+        await ctx.send("음성 채널에 먼저 입장하세요.")
+        return
+
+    guild_id = ctx.guild.id
+    vc = discord.utils.get(bot.voice_clients, guild=ctx.guild)
+
+    if vc is not None:
+        await ctx.send("이미 음성 채널에 있습니다.")
+        return
+
+    try:
+        vc = await ctx.author.voice.channel.connect()
+        stay_mode[guild_id] = True
+        tts_queues[guild_id] = deque()
+        active_text_channels[guild_id] = ctx.channel.id
+        active_voice_channels[guild_id] = ctx.author.voice.channel.id
+        await ctx.send("음성 채널에 입장했습니다.")
+    except discord.ClientException:
+        await ctx.send("음성 채널 접속에 실패했습니다.")
+    except discord.opus.OpusNotLoaded:
+        await ctx.send("오디오 라이브러리 로드 실패. pynacl 설치 여부를 확인하세요.")
+
+@bot.command(name="finish")
+async def finish(ctx):
+    guild_id = ctx.guild.id
+    vc = discord.utils.get(bot.voice_clients, guild=ctx.guild)
+
+    if vc is None:
+        await ctx.send("봇이 음성 채널에 없습니다.")
+        return
+
+    await ctx.send("음성 채널에서 퇴장합니다.")
+    await cleanup(guild_id, vc)
+
+token = os.getenv("DISCORD_TOKEN")
+if not token:
+    raise ValueError(".env 파일에 DISCORD_TOKEN이 없습니다.")
+
+bot.run(token)
