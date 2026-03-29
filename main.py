@@ -5,6 +5,8 @@ from state import (tts_queues, is_processing, stay_mode,
 from player import process_queue, cleanup
 from collections import deque
 import asyncio
+from player import RVC_MODEL_MAP
+from state import current_rvc_model
 
 @bot.event
 async def on_ready():
@@ -111,19 +113,22 @@ VOICE_MAP = {
 }
 
 @bot.command(name="voice")
-async def voice(ctx, number: str = None):
-    if number not in VOICE_MAP:
-        await ctx.send(
-            "사용 가능한 목소리:\n"
-            "`/voice 1` → SunHi (여성)\n"
-            "`/voice 2` → InJoon (남성1)\n"
-            "`/voice 3` → Hyunsu (남성2)"
-        )
+async def voice(ctx, name: str = None):
+    guild_id = ctx.guild.id
+
+    # [수정] 인자 없으면 기본값(edge-tts)으로 초기화
+    if name is None:
+        current_rvc_model[guild_id] = None
+        await ctx.send("기본 목소리(SunHi)로 변경되었습니다.")
         return
 
-    guild_id = ctx.guild.id
-    voice_name, label = VOICE_MAP[number]
-    current_voice[guild_id] = voice_name
-    await ctx.send(f"< 목소리 변경됨: {label} >")
+    name = name.upper()
+    if name not in RVC_MODEL_MAP:
+        model_list = "\n".join([f"`!voice {k}`" for k in RVC_MODEL_MAP.keys()])
+        await ctx.send(f"사용 가능한 모델:\n{model_list}\n기본값으로 돌아가려면 `!voice` 입력")
+        return
+
+    current_rvc_model[guild_id] = name
+    await ctx.send(f"목소리가 변경되었습니다: {name}")
 
 bot.run(token)
